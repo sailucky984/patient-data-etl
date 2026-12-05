@@ -1,182 +1,82 @@
-import logging
-import psycopg
-import os
+"""Load a validated CSV into a demo PostgreSQL database."""
+import argparse
 import csv
-from dotenv import load_dotenv
-import time
+from datetime import date
+import logging
+import os
+from pathlib import Path
 
-# Step 1: Load database credentials from .env
-load_dotenv()
+FIELDS = ("patient_id", "patient_name", "gender", "date_of_birth", "city",
+          "state", "region", "primary_condition", "payer_type")
+LIMITS = (50, 50, 10, None, 50, 50, 50, 100, 50)
 
-logging.basicConfig(
-    filename="app.log",
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
+def normalize(row):
+    values = [(row.get(key) or "").strip() for key in FIELDS]
+    if not values[0] or not values[1]:
+        raise ValueError("Missing ID or name")
+    for value, limit in zip(values, LIMITS):
+        if limit is not None and len(value) > limit:
+            raise ValueError("Field exceeds schema limit")
+    if values[3]:
+        parsed = date.fromisoformat(values[3])
+        if parsed.isoformat() != values[3]:
+            raise ValueError("Date must be YYYY-MM-DD")
+        values[3] = parsed
+    return tuple(value if value != "" else None for value in values)
 
-# Step 2: Connect to PostgreSQL
-connection = psycopg.connect(
-    host=os.getenv("DB_HOST"),
-    port=os.getenv("DB_PORT"),
-    dbname=os.getenv("DB_NAME"),
-    user=os.getenv("DB_USER"),
-    password=os.getenv("DB_PASSWORD")
-)
-
-print("Connected to the database!")
-logging.info("Connected to the database!")
-
-inserted_rows = 0
-skipped_rows = 0
-duplicate_rows = 0
-start_time = time.time()
-try:
-    # Step 3: Create a cursor
-    with connection.cursor() as cur:
-
-        # Step 4: Create the table
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS Patients (
-                patient_id VARCHAR(50) PRIMARY KEY,
-                patient_name VARCHAR(50),
-                gender VARCHAR(10),
-                date_of_birth DATE,
-                city VARCHAR(50),
-                state VARCHAR(50),
-                region VARCHAR(50),
-                primary_condition VARCHAR(100),
-                payer_type VARCHAR(50)
-            )
-        """)
-
-
-        # Step 5: Open the CSV file
-        with open(
-            r"C:\Users\sailu\Downloads\Patients.csv",
-            "r",
-            newline="",
-            encoding="utf-8-sig"
-        ) as f:
-
-            reader = csv.DictReader(f)
-
-            if not reader.fieldnames:
-                raise ValueError("CSV file is empty or has no headers")
-
-            required_columns = {
-                "patient_id",
-                "patient_name",
-                "gender",
-                "date_of_birth",
-                "city",
-                "state",
-                "region",
-                "primary_condition",
-                "payer_type"
-            }
-
-            # if not required_columns.issubset(reader.fieldnames or []):
-            #     raise ValueError("CSV is missing required columns")
-
-            actual_columns = set(reader.fieldnames or [])
-            missing_columns = required_columns - actual_columns
-
-            if missing_columns:
-                raise ValueError(f"Missing columns: {missing_columns}")
-
-            # Step 6: Process each CSV row
-            logging.info("Patient CSV import started")
-
-            total_rows = 0
-
+def run(path, connection):
+    counts = dict(total=0, inserted=0, duplicates=0, rejected=0)
+    with open(path, encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        headers = reader.fieldnames or []
+        if not set(FIELDS).issubset(headers) or len(headers) != len(set(headers)):
+            raise ValueError("Missing or duplicate CSV headers")
+        with connection.transaction(), connection.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS patients (
+                    patient_id VARCHAR(50) PRIMARY KEY,
+                    patient_name VARCHAR(50) NOT NULL,
+                    gender VARCHAR(10), date_of_birth DATE,
+                    city VARCHAR(50), state VARCHAR(50), region VARCHAR(50),
+                    primary_condition VARCHAR(100), payer_type VARCHAR(50)
+                )
+            """)
             for row in reader:
-                total_rows += 1
-                if (
-                    not (row["patient_id"] or "").strip()
-                    or not (row["patient_name"] or "").strip()
-                ):  
-                    skipped_rows += 1
-                    logging.warning("Skipped row: patient ID or name is missing")
-                    continue
-                    skipped_rows += 1
-                    logging.warning("Skipped rows: patient_id or patient_name is missing")
-                    continue
-                
+                counts["total"] += 1
                 try:
-                    # Step 7: Insert the record
-                    cur.execute("""
-                        INSERT INTO Patients (patient_id, patient_name, gender, date_of_birth, city, state, region, primary_condition, payer_type)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (patient_id) DO NOTHING
-                    """, (row["patient_id"], row["patient_name"], row["gender"], row["date_of_birth"], row["city"], row["state"], row["region"], row["primary_condition"], row["payer_type"]))
+                    if None in row or any(row.get(k) is None for k in FIELDS):
+                        raise ValueError("Malformed CSV row")
+                    values = normalize(row)
+                except ValueError:
+                    counts["rejected"] += 1
+                    continue
+                cur.execute("""
+                    INSERT INTO patients (
+                        patient_id, patient_name, gender, date_of_birth, city,
+                        state, region, primary_condition, payer_type
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (patient_id) DO NOTHING
+                """, values)
+                counts["inserted" if cur.rowcount == 1 else "duplicates"] += 1
+            if counts["total"] != sum(counts[k] for k in ("inserted", "duplicates", "rejected")):
+                raise RuntimeError("Row reconciliation failed")
+    return counts
 
-                    # Step 8: Count inserted and duplicate rows
-                    if cur.rowcount == 1:
-                        inserted_rows += 1
-                        # logging.info("Inserted:%s", row["patient_name"])
-                    else:
-                        duplicate_rows += 1
-                        # logging.warning("Duplicate ID skipped: %s", row["patient_id"])
+def main():
+    import psycopg
+    from dotenv import load_dotenv
+    load_dotenv()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv_path", type=Path)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    with psycopg.connect(host=os.getenv("DB_HOST", "localhost"),
+                         port=os.getenv("DB_PORT", "5432"),
+                         dbname=os.environ["DB_NAME"],
+                         user=os.environ["DB_USER"],
+                         password=os.environ["DB_PASSWORD"]) as connection:
+        counts = run(args.csv_path, connection)
+    logging.info("ETL summary: %s", counts)
 
-                except (ValueError, TypeError, KeyError) as e:
-                    skipped_rows += 1
-                    logging.error(f"Invalid row skipped: {row}. Error: {e}")
-
-        # Step 9: Save all successful inserts
-        logging.info("CSV file: Patients.csv")
-
-        if total_rows == inserted_rows + duplicate_rows + skipped_rows:
-            logging.info("Row count validation passed")
-        else:
-            logging.warning("Row count validation failed")
-
-        # logging.info("Total rows processed: %s", total_rows)
-        logging.info("ETL summary | Total: %d | Inserted: %d | Skipped: %d | Duplicates : %d",
-            total_rows,
-            inserted_rows,
-            skipped_rows,
-            duplicate_rows
-        )
-
-        print(f"\nETL summary | Total: {total_rows} |"
-         f"Inserted: {inserted_rows} |"
-         f"Skipped:{skipped_rows} |"
-         f" Duplicates :{duplicate_rows}" 
-        )
-
-        connection.commit()
-        # logging.info("Patient CSV import completed successfully")
-
-        # print(f"\nInserted: {inserted_rows}")
-        # print(f"Skipped: {skipped_rows}")
-
-        # logging.info("\nInserted: %s", inserted_rows)
-        # logging.info("Skipped: %s", skipped_rows)
-
-        # Step 10: Verify the database records
-        # cur.execute("SELECT * FROM patients ORDER BY id limit 5")
-        # rows = cur.fetchall()
-
-        # logging.info("\nPatient records:")
-
-        cur.execute("SELECT * FROM patients ORDER BY id limit 10")
-        rows = cur.fetchall()
-
-        for row in rows:
-            (
-            print(row)
-            )
-        
-        end_time = time.time()
-        duration = end_time - start_time
-        print(f"\nETL completed in {duration:.2f} seconds")
-        logging.info("ETL duration: %.2f seconds", duration)
-
-except Exception:
-    connection.rollback()
-    logging.exception("Patient data import failed")
-    raise
-
-finally:
-    connection.close()
-    print("\nDatabase connection closed! Thank you for using the Patient Data Importer.")
+if __name__ == "__main__":
+    main()
