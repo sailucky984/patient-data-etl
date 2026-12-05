@@ -1,1 +1,10 @@
 .env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+*.log
+.pytest_cache/
+data/*
+!data/sample_patients.csv
