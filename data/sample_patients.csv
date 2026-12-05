@@ -1,0 +1,5 @@
+patient_id,patient_name,gender,date_of_birth,city,state,region,primary_condition,payer_type
+DEMO001,Example Person A,,1990-01-01,Demo City,Demo State,North,Example Condition,Self Pay
+DEMO002,Example Person B,,1985-06-15,Demo City,Demo State,South,Example Condition,Insurance
+DEMO001,Example Person A,,1990-01-01,Demo City,Demo State,North,Example Condition,Self Pay
+,Example Invalid,,,,,,,
